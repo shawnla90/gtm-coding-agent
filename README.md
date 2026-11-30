@@ -234,6 +234,13 @@ Claude reads the CLAUDE.md, asks you 6 questions about your GTM, then:
 - Copies the right templates
 - Gives you a 3-5 chapter learning path
 
+### Using Monid (optional)
+
+Export `MONID_API_KEY` to fetch Apollo company enrichment through Monid in the Apollo prospecting starter.
+Monid gives you the same Apollo company data with one API key, pay per call.
+The starter's people search and contact reveal still use `APOLLO_API_KEY`.
+See the [Monid docs](https://docs.monid.ai).
+
 ---
 
 ## Who This Is For
