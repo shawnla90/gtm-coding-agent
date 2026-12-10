@@ -6,9 +6,9 @@ A connector is a Python script that calls an external data source and writes nor
 
 | File | Apify actor | Writes to |
 |---|---|---|
-| `scripts/scrape_linkedin.py` | `harvestapi/*` (default); opt-in `johnvc/linkedin-posts-api` via `LINKEDIN_POSTS_PROVIDER=johnvc` | `content_items` (platform='linkedin') |
-| `scripts/scrape_x.py` | `apidojo/tweet-scraper` | `content_items` (platform='x') |
-| `scripts/scrape_reddit.py` | `trudax/reddit-scraper-lite` | `reddit_threads` |
+| `scripts/scrape_linkedin.py` | `harvestapi/*` (default); opt-in `johnvc/linkedin-posts-api` via `LINKEDIN_POSTS_PROVIDER=johnvc`; opt-in SocialTap via `LINKEDIN_POSTS_PROVIDER=socialtap` | `content_items` (platform='linkedin') |
+| `scripts/scrape_x.py` | `apidojo/tweet-scraper` (default); opt-in SocialTap via `X_POSTS_PROVIDER=socialtap` | `content_items` (platform='x') |
+| `scripts/scrape_reddit.py` | `trudax/reddit-scraper-lite` (default); opt-in SocialTap via `REDDIT_THREADS_PROVIDER=socialtap` | `reddit_threads` |
 
 ## The connector contract
 
@@ -110,6 +110,8 @@ Keep a 5 to 10 row fixture per platform in `tests/fixtures/` so anyone cloning t
 ## Adding a non-Apify source
 
 If the source doesn't have an Apify actor (custom API, RSS feed, public JSON endpoint), skip the subprocess layer and just `requests.get(...)`. Same contract: read from `sources`, normalize, dedupe, insert, log.
+
+The SocialTap providers in the table follow this pattern. [SocialTap](https://socialtap.dev/?ref=oss-gtm-coding-agent) is a REST API for public social media data: `_lib.fetch_socialtap_posts()` sends a GET per source with `SOCIALTAP_API_KEY` (standard library only) and follows the page cursor, and each connector's `item_from_socialtap()` maps a post onto the fields its Apify path already reads, so the inserts don't change. Unset the `*_PROVIDER` variable to go back to Apify.
 
 ## When to graduate from SQLite
 

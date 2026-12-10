@@ -1,0 +1,77 @@
+{
+  "linkedin": {
+    "data": [
+      {
+        "platform": "linkedin",
+        "id": "7400000000000000001",
+        "url": "https://www.linkedin.com/feed/update/urn:li:activity:7400000000000000001",
+        "text": "Sample company post for fixture tests.",
+        "published_at": "2026-11-10T18:09:34Z",
+        "author": {
+          "username": "example-co",
+          "display_name": "Example Co",
+          "avatar_url": "https://example.com/example-co.jpg"
+        },
+        "metrics": {"view_count": null, "like_count": 562, "comment_count": 36, "share_count": null, "repost_count": 12},
+        "platform_specific": {"linkedin": {"repost_activity_id": null}}
+      },
+      {
+        "platform": "linkedin",
+        "id": "7400000000000000002",
+        "url": "https://www.linkedin.com/feed/update/urn:li:activity:7400000000000000002",
+        "text": "An employee's post the company reposted.",
+        "published_at": "2026-11-08T09:00:00Z",
+        "author": {
+          "username": "example-person",
+          "display_name": "Example Person",
+          "avatar_url": "https://example.com/example-person.jpg"
+        },
+        "metrics": {"view_count": null, "like_count": 40, "comment_count": 2, "share_count": null, "repost_count": null},
+        "platform_specific": {"linkedin": {"repost_activity_id": "7400000000000000003"}}
+      }
+    ],
+    "page": {"has_more": false, "next_cursor": null, "end_reason": "platform_limit"}
+  },
+  "x": {
+    "data": [
+      {
+        "platform": "x",
+        "id": "2000000000000000001",
+        "url": "https://x.com/example/status/2000000000000000001",
+        "text": "Sample post for fixture tests.",
+        "published_at": "2026-11-09T16:45:44Z",
+        "author": {"username": "example", "display_name": "Example"},
+        "metrics": {"view_count": 1200, "like_count": 29, "comment_count": 4, "share_count": null, "repost_count": 3, "quote_count": 1},
+        "platform_specific": {"x": {"reposted_post_id": null}}
+      },
+      {
+        "platform": "x",
+        "id": "2000000000000000002",
+        "url": "https://x.com/example/status/2000000000000000002",
+        "text": "Someone else's post, reposted.",
+        "published_at": "2026-11-08T10:00:00Z",
+        "author": {"username": "example", "display_name": "Example"},
+        "metrics": {"view_count": 900, "like_count": 10, "comment_count": 0, "share_count": null, "repost_count": 1, "quote_count": 0},
+        "platform_specific": {"x": {"reposted_post_id": "1999999999999999999"}}
+      }
+    ],
+    "page": {"has_more": true, "next_cursor": "c2", "end_reason": null}
+  },
+  "reddit": {
+    "data": [
+      {
+        "platform": "reddit",
+        "id": "t3_abc123",
+        "url": "https://www.reddit.com/r/sales/comments/abc123/sample_thread/",
+        "title": "Sample thread for fixture tests",
+        "text": "Thread body.",
+        "published_at": "2026-11-02T15:18:53Z",
+        "author": {"username": "example_user"},
+        "is_nsfw": false,
+        "metrics": {"like_count": 57, "comment_count": 14},
+        "platform_specific": {"reddit": {"score": 57}}
+      }
+    ],
+    "page": {"has_more": false, "next_cursor": null, "end_reason": "end"}
+  }
+}

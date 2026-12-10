@@ -4,6 +4,8 @@ scrape_x.py — Pull recent tweets from tracked X/Twitter sources.
 
 Uses the Apify actor `apidojo/tweet-scraper` to fetch recent tweets for each
 source with platform='x' and status='active'. Inserts into content_items.
+Opt into SocialTap's `/v1/x/posts` with `X_POSTS_PROVIDER=socialtap` and
+`SOCIALTAP_API_KEY` (same SQLite writes).
 
 Usage:
   python3 scripts/scrape_x.py                         # scrape all active X sources
@@ -11,6 +13,7 @@ Usage:
   python3 scripts/scrape_x.py --max-posts 40           # per source
   python3 scripts/scrape_x.py --max-age-days 14        # how far back
   python3 scripts/scrape_x.py --dry-run                # plan only
+  X_POSTS_PROVIDER=socialtap python3 scripts/scrape_x.py
 """
 
 from __future__ import annotations
@@ -20,14 +23,20 @@ import sys
 from datetime import datetime, timedelta
 
 from _lib import (
+    fetch_socialtap_posts,
     finish_scrape_run,
     get_apify_token,  # noqa: F401
     get_db,
+    get_provider,
+    get_socialtap_key,
     run_apify_actor,
     start_scrape_run,
 )
 
 ACTOR_TWEETS = "apidojo/tweet-scraper"
+SOCIALTAP_POSTS = "/v1/x/posts"
+
+VALID_PROVIDERS = ("apidojo", "socialtap")
 
 
 def _parse_created_at(raw: str | None) -> str | None:
@@ -38,6 +47,61 @@ def _parse_created_at(raw: str | None) -> str | None:
         return dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
     except Exception:
         return raw
+
+
+def x_posts_provider() -> str:
+    """Return the configured X posts provider (default apidojo).
+
+    Set ``X_POSTS_PROVIDER=socialtap`` to call SocialTap instead of
+    ``apidojo/tweet-scraper``. Unknown values raise.
+    """
+    return get_provider("X_POSTS_PROVIDER", VALID_PROVIDERS)
+
+
+def actor_call_for_source(
+    source: dict,
+    max_posts: int,
+    start: str,
+    end: str,
+    provider: str | None = None,
+) -> tuple[str, dict]:
+    """Return ``(actor_id, input_payload)`` for one X source.
+
+    socialtap returns ``(path, query)`` for one GET, newest first, which stops
+    paging at ``since``.
+    """
+    provider = provider or x_posts_provider()
+    handle = str(source["handle"]).lstrip("@")
+    if provider == "socialtap":
+        return SOCIALTAP_POSTS, {"handle": handle, "since": start, "limit": max_posts}
+    return (
+        ACTOR_TWEETS,
+        {
+            "twitterHandles": [handle],
+            "maxItems": max_posts,
+            "sort": "Latest",
+            "start": start,
+            "end": end,
+        },
+    )
+
+
+def item_from_socialtap(post: dict) -> dict:
+    """Map a SocialTap post onto the apidojo fields the ingest loop reads."""
+    metrics = post.get("metrics") or {}
+    x = (post.get("platform_specific") or {}).get("x") or {}
+    published_at = post.get("published_at")
+    return {
+        "id": post["id"],
+        "url": post["url"],
+        "text": post.get("text") or "",
+        "createdAt": published_at.replace("Z", "+00:00") if published_at else None,
+        "likeCount": metrics.get("like_count"),
+        "replyCount": metrics.get("comment_count"),
+        "retweetCount": metrics.get("repost_count"),
+        "viewCount": metrics.get("view_count"),
+        "isRetweet": bool(x.get("reposted_post_id")),
+    }
 
 
 def main() -> int:
@@ -72,17 +136,25 @@ def main() -> int:
         print("No matching X sources found.")
         return 0
 
-    print(f"Found {len(sources)} X sources:")
+    provider = x_posts_provider()
+    print(f"Found {len(sources)} X sources (provider={provider}):")
     for s in sources:
         print(f"  [{s['id']:3}] {s['name']:40} @{s['handle']}")
 
+    end = datetime.utcnow().strftime("%Y-%m-%d")
+    start = (datetime.utcnow() - timedelta(days=args.max_age_days)).strftime("%Y-%m-%d")
+
     if args.dry_run:
+        for s in sources:
+            actor, payload = actor_call_for_source(s, args.max_posts, start, end, provider=provider)
+            print(f"  would call {actor} with {payload}")
         print("\n(dry-run — no Apify calls made)")
         return 0
 
-    get_apify_token()
-    end = datetime.utcnow().strftime("%Y-%m-%d")
-    start = (datetime.utcnow() - timedelta(days=args.max_age_days)).strftime("%Y-%m-%d")
+    if provider == "socialtap":
+        get_socialtap_key()
+    else:
+        get_apify_token()
 
     run_id = start_scrape_run(
         conn,
@@ -95,17 +167,13 @@ def main() -> int:
     for s in sources:
         handle = str(s["handle"]).lstrip("@")
         print(f"\n── @{handle} ({s['name']}) ──")
-        items = run_apify_actor(
-            ACTOR_TWEETS,
-            {
-                "twitterHandles": [handle],
-                "maxItems": args.max_posts,
-                "sort": "Latest",
-                "start": start,
-                "end": end,
-            },
-            timeout=600,
-        )
+        actor, payload = actor_call_for_source(s, args.max_posts, start, end, provider=provider)
+        if provider == "socialtap":
+            items = fetch_socialtap_posts(actor, payload)
+            if items:
+                items = [item_from_socialtap(p) for p in items]
+        else:
+            items = run_apify_actor(actor, payload, timeout=600)
         if items is None:
             continue
         if not items:

@@ -4,7 +4,9 @@ scrape_linkedin.py — Pull recent LinkedIn posts from tracked sources.
 
 Default Apify Actors: `harvestapi/linkedin-profile-posts` and
 `harvestapi/linkedin-company-posts`. Opt into `johnvc/linkedin-posts-api` with
-`LINKEDIN_POSTS_PROVIDER=johnvc` (same SQLite writes; input schema differs).
+`LINKEDIN_POSTS_PROVIDER=johnvc`, or into SocialTap's `/v1/linkedin/posts` with
+`LINKEDIN_POSTS_PROVIDER=socialtap` and `SOCIALTAP_API_KEY` (same SQLite writes;
+input schema differs).
 
 Usage:
   python3 scripts/scrape_linkedin.py                       # scrape all active LinkedIn sources
@@ -15,19 +17,22 @@ Usage:
   python3 scripts/scrape_linkedin.py --max-age-days 0       # disable age filter (not recommended)
   python3 scripts/scrape_linkedin.py --dry-run              # plan only, no Apify spend
   LINKEDIN_POSTS_PROVIDER=johnvc python3 scripts/scrape_linkedin.py
+  LINKEDIN_POSTS_PROVIDER=socialtap python3 scripts/scrape_linkedin.py
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from datetime import datetime, timedelta, timezone
 
 from _lib import (
+    fetch_socialtap_posts,
     finish_scrape_run,
     get_apify_token,  # noqa: F401 — validates presence before we call apify CLI
     get_db,
+    get_provider,
+    get_socialtap_key,
     run_apify_actor,
     start_scrape_run,
 )
@@ -78,22 +83,19 @@ def parse_published_at(value) -> datetime | None:
 ACTOR_PROFILE_POSTS = "harvestapi/linkedin-profile-posts"
 ACTOR_COMPANY_POSTS = "harvestapi/linkedin-company-posts"
 ACTOR_JOHNVC_POSTS = "johnvc/linkedin-posts-api"
+SOCIALTAP_POSTS = "/v1/linkedin/posts"
 
-VALID_PROVIDERS = frozenset({"harvestapi", "johnvc"})
+VALID_PROVIDERS = ("harvestapi", "johnvc", "socialtap")
 
 
 def linkedin_posts_provider() -> str:
     """Return the configured LinkedIn posts provider (default harvestapi).
 
-    Set ``LINKEDIN_POSTS_PROVIDER=johnvc`` to call ``johnvc/linkedin-posts-api``
-    instead of the harvestapi profile/company Actors. Unknown values raise.
+    Set ``LINKEDIN_POSTS_PROVIDER=johnvc`` to call ``johnvc/linkedin-posts-api``,
+    or ``socialtap`` to call SocialTap, instead of the harvestapi profile/company
+    Actors. Unknown values raise.
     """
-    raw = (os.environ.get("LINKEDIN_POSTS_PROVIDER") or "harvestapi").strip().lower()
-    if raw not in VALID_PROVIDERS:
-        raise ValueError(
-            f"LINKEDIN_POSTS_PROVIDER must be one of {sorted(VALID_PROVIDERS)}, got {raw!r}"
-        )
-    return raw
+    return get_provider("LINKEDIN_POSTS_PROVIDER", VALID_PROVIDERS)
 
 
 def is_company_source(source: dict) -> bool:
@@ -134,14 +136,22 @@ def actor_call_for_source(
     source: dict,
     max_posts: int,
     provider: str | None = None,
+    since: str | None = None,
 ) -> tuple[str, dict]:
     """Return ``(actor_id, input_payload)`` for one LinkedIn source.
 
     harvestapi uses separate profile/company Actors with public-identifier lists.
     johnvc uses one Actor with ``profileUrls`` for both person and company pages.
+    socialtap returns ``(path, query)`` for one GET that takes either page's URL;
+    ``since`` stops it paging past the age cutoff.
     """
     provider = provider or linkedin_posts_provider()
     is_company = is_company_source(source)
+    if provider == "socialtap":
+        query = {"handle": profile_url_for_source(source), "limit": max_posts}
+        if since:
+            query["since"] = since
+        return SOCIALTAP_POSTS, query
     if provider == "johnvc":
         return (
             ACTOR_JOHNVC_POSTS,
@@ -159,6 +169,28 @@ def actor_call_for_source(
             "maxItems": max_posts,
         },
     )
+
+
+def item_from_socialtap(post: dict) -> dict:
+    """Map a SocialTap post onto the harvestapi fields the ingest loop reads."""
+    metrics = post.get("metrics") or {}
+    item = {
+        "id": post["id"],
+        "linkedinUrl": post["url"],
+        "content": post.get("text") or "",
+        "postedAt": post.get("published_at"),
+        "engagement": {
+            "likes": metrics.get("like_count"),
+            "comments": metrics.get("comment_count"),
+            "shares": metrics.get("repost_count"),
+            "views": metrics.get("view_count"),
+        },
+    }
+    # A repost carries the original author, whose picture isn't the source's.
+    linkedin = (post.get("platform_specific") or {}).get("linkedin") or {}
+    if not linkedin.get("repost_activity_id"):
+        item["author"] = {"pictureUrl": (post.get("author") or {}).get("avatar_url")}
+    return item
 
 
 def main() -> int:
@@ -181,6 +213,7 @@ def main() -> int:
         print(f"Ingest filter: dropping posts published before {cutoff.date().isoformat()} ({args.max_age_days}d cutoff)")
 
     provider = linkedin_posts_provider()
+    since = cutoff.date().isoformat() if cutoff else None
     conn = get_db()
     conditions = ["platform = 'linkedin'", "status = 'active'", "handle IS NOT NULL"]
     params: list = []
@@ -210,12 +243,16 @@ def main() -> int:
 
     if args.dry_run:
         for s in sources:
-            actor, payload = actor_call_for_source(s, args.max_posts, provider=provider)
+            actor, payload = actor_call_for_source(s, args.max_posts, provider=provider, since=since)
             print(f"  would call {actor} with {payload}")
         print("\n(dry-run — no Apify calls made)")
         return 0
 
-    get_apify_token()  # fail fast if token missing
+    # fail fast if token missing
+    if provider == "socialtap":
+        get_socialtap_key()
+    else:
+        get_apify_token()
     run_id = start_scrape_run(
         conn,
         name="linkedin-posts",
@@ -226,14 +263,19 @@ def main() -> int:
     total_ingested = 0
     for s in sources:
         is_company = is_company_source(s)
-        actor, payload = actor_call_for_source(s, args.max_posts, provider=provider)
+        actor, payload = actor_call_for_source(s, args.max_posts, provider=provider, since=since)
         source_type = "company" if is_company else "profile"
         print(f"\n── {s['name']} ({s['handle']}, {source_type}) ──")
-        items = run_apify_actor(
-            actor,
-            payload,
-            timeout=600,
-        )
+        if provider == "socialtap":
+            items = fetch_socialtap_posts(actor, payload)
+            if items:
+                items = [item_from_socialtap(p) for p in items]
+        else:
+            items = run_apify_actor(
+                actor,
+                payload,
+                timeout=600,
+            )
         if items is None:
             print("  (skipped due to error)")
             continue
