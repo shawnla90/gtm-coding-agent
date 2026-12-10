@@ -4,7 +4,8 @@ scrape_reddit.py — Pull recent threads from tracked subreddits.
 
 Uses the Apify actor `trudax/reddit-scraper-lite` to fetch top threads from
 each source with platform='reddit' and status='active'. Inserts into
-reddit_threads.
+reddit_threads. Opt into SocialTap's `/v1/reddit/subreddit_posts` with
+`REDDIT_THREADS_PROVIDER=socialtap` and `SOCIALTAP_API_KEY` (same SQLite writes).
 
 Usage:
   python3 scripts/scrape_reddit.py                      # all active subreddits
@@ -12,24 +13,105 @@ Usage:
   python3 scripts/scrape_reddit.py --window week        # day|week|month|year|all
   python3 scripts/scrape_reddit.py --max-items 50       # per subreddit
   python3 scripts/scrape_reddit.py --dry-run            # plan only
+  REDDIT_THREADS_PROVIDER=socialtap python3 scripts/scrape_reddit.py
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 from _lib import (
+    fetch_socialtap_posts,
     finish_scrape_run,
     get_apify_token,  # noqa: F401
     get_db,
+    get_provider,
+    get_socialtap_key,
     run_apify_actor,
     start_scrape_run,
 )
 
 ACTOR_REDDIT = "trudax/reddit-scraper-lite"
+SOCIALTAP_POSTS = "/v1/reddit/subreddit_posts"
 VALID_WINDOWS = {"hour", "day", "week", "month", "year", "all"}
+VALID_PROVIDERS = ("trudax", "socialtap")
+
+# SocialTap's sort names, and how far back each --window reaches.
+SOCIALTAP_SORTS = {"top": "popular", "new": "newest", "hot": "hot", "rising": "rising"}
+WINDOW_SPANS = {
+    "hour": timedelta(hours=1),
+    "day": timedelta(days=1),
+    "week": timedelta(days=7),
+    "month": timedelta(days=30),
+    "year": timedelta(days=365),
+}
+
+
+def reddit_threads_provider() -> str:
+    """Return the configured Reddit threads provider (default trudax).
+
+    Set ``REDDIT_THREADS_PROVIDER=socialtap`` to call SocialTap instead of
+    ``trudax/reddit-scraper-lite``. Unknown values raise.
+    """
+    return get_provider("REDDIT_THREADS_PROVIDER", VALID_PROVIDERS)
+
+
+def actor_call_for_subreddit(
+    sub: str,
+    sort: str,
+    window: str,
+    max_items: int,
+    provider: str | None = None,
+) -> tuple[str, dict]:
+    """Return ``(actor_id, input_payload)`` for one subreddit.
+
+    socialtap returns ``(path, query)`` for one GET. Like Reddit's ``?t=``,
+    the window only applies to top, through ``since``.
+    """
+    provider = provider or reddit_threads_provider()
+    if provider == "socialtap":
+        query = {
+            "url": f"https://www.reddit.com/r/{sub}/",
+            "sort": SOCIALTAP_SORTS[sort],
+            "limit": max_items,
+        }
+        if sort == "top" and window in WINDOW_SPANS:
+            since = datetime.now(timezone.utc) - WINDOW_SPANS[window]
+            query["since"] = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return SOCIALTAP_POSTS, query
+    return (
+        ACTOR_REDDIT,
+        {
+            "startUrls": [{"url": f"https://www.reddit.com/r/{sub}/{sort}/?t={window}"}],
+            "maxItems": max_items,
+            "scrollTimeout": 40,
+            "includeNSFW": False,
+            "skipComments": True,
+            "searchPosts": True,
+            "searchComments": False,
+            "searchCommunities": False,
+            "searchUsers": False,
+        },
+    )
+
+
+def item_from_socialtap(post: dict) -> dict:
+    """Map a SocialTap post onto the trudax fields the ingest loop reads."""
+    reddit = (post.get("platform_specific") or {}).get("reddit") or {}
+    return {
+        "id": post["id"],
+        "title": post.get("title") or "",
+        "url": post["url"],
+        "permalink": urlparse(post["url"]).path,
+        "username": (post.get("author") or {}).get("username"),
+        "body": post.get("text") or "",
+        "score": reddit.get("score"),
+        "numComments": (post.get("metrics") or {}).get("comment_count"),
+        "createdAt": post.get("published_at"),
+    }
 
 
 def main() -> int:
@@ -61,15 +143,24 @@ def main() -> int:
         print("No matching subreddit sources found.")
         return 0
 
-    print(f"Found {len(subs)} subreddits:")
+    provider = reddit_threads_provider()
+    print(f"Found {len(subs)} subreddits (provider={provider}):")
     for s in subs:
         print(f"  [{s['id']:3}] r/{s['handle']}")
 
     if args.dry_run:
+        for s in subs:
+            actor, payload = actor_call_for_subreddit(
+                s["handle"], args.sort, args.window, args.max_items, provider=provider
+            )
+            print(f"  would call {actor} with {payload}")
         print("\n(dry-run — no Apify calls made)")
         return 0
 
-    get_apify_token()
+    if provider == "socialtap":
+        get_socialtap_key()
+    else:
+        get_apify_token()
     run_id = start_scrape_run(
         conn,
         name="reddit-threads",
@@ -80,23 +171,16 @@ def main() -> int:
     total_ingested = 0
     for s in subs:
         sub = s["handle"]
-        url = f"https://www.reddit.com/r/{sub}/{args.sort}/?t={args.window}"
         print(f"\n── r/{sub} ({args.sort}, t={args.window}) ──")
-        items = run_apify_actor(
-            ACTOR_REDDIT,
-            {
-                "startUrls": [{"url": url}],
-                "maxItems": args.max_items,
-                "scrollTimeout": 40,
-                "includeNSFW": False,
-                "skipComments": True,
-                "searchPosts": True,
-                "searchComments": False,
-                "searchCommunities": False,
-                "searchUsers": False,
-            },
-            timeout=600,
+        actor, payload = actor_call_for_subreddit(
+            sub, args.sort, args.window, args.max_items, provider=provider
         )
+        if provider == "socialtap":
+            items = fetch_socialtap_posts(actor, payload)
+            if items:
+                items = [item_from_socialtap(p) for p in items if not p.get("is_nsfw")]
+        else:
+            items = run_apify_actor(actor, payload, timeout=600)
         if items is None:
             continue
         if not items:

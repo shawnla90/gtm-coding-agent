@@ -3,6 +3,8 @@
 - get_db() — opens the intel.db SQLite connection
 - get_api_key() — loads ANTHROPIC_API_KEY from env or .env.local
 - run_apify_actor() — subprocess wrapper around the `apify` CLI
+- get_provider() — reads a connector's opt-in provider switch from env
+- fetch_socialtap_posts() — GET a SocialTap posts endpoint, following its cursor
 - start_scrape_run / finish_scrape_run — bookend entries in scrape_runs
 """
 
@@ -14,13 +16,17 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = REPO_ROOT / "data" / "intel.db"
 ENV_FILE = REPO_ROOT / ".env.local"
+SOCIALTAP_API = "https://socialtap.dev"
 
 
 def get_db() -> sqlite3.Connection:
@@ -72,6 +78,66 @@ def get_apify_token() -> str:
             "APIFY_TOKEN not found. Set it in the environment or intel/.env.local"
         )
     return token
+
+
+def get_socialtap_key() -> str:
+    key = get_env("SOCIALTAP_API_KEY")
+    if not key:
+        sys.exit(
+            "SOCIALTAP_API_KEY not found. Set it in the environment or intel/.env.local"
+        )
+    return key
+
+
+def get_provider(env_var: str, providers: tuple[str, ...]) -> str:
+    """Return the provider named by ``env_var``; the first entry is the default.
+
+    Unknown values raise.
+    """
+    raw = (os.environ.get(env_var) or providers[0]).strip().lower()
+    if raw not in providers:
+        raise ValueError(f"{env_var} must be one of {sorted(providers)}, got {raw!r}")
+    return raw
+
+
+def fetch_socialtap_posts(
+    path: str,
+    params: dict[str, Any],
+    timeout: int = 120,
+) -> list[dict[str, Any]] | None:
+    """GET a SocialTap posts endpoint and follow ``page.next_cursor``.
+
+    Stops once ``params["limit"]`` posts are in or the list ends.
+    Returns None on error before any posts arrive, [] if no posts.
+    """
+    headers = {"x-api-key": get_socialtap_key()}
+    want = int(params["limit"])
+    items: list[dict[str, Any]] = []
+    cursor = None
+    print(f"  › GET {path}")
+    while len(items) < want:
+        query = {**params, "limit": want - len(items)}
+        if cursor:
+            query["cursor"] = cursor
+        req = urllib.request.Request(f"{SOCIALTAP_API}{path}?{urlencode(query)}", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                page = json.load(r)
+        except urllib.error.HTTPError as e:
+            try:
+                err = json.load(e).get("error") or {}
+            except ValueError:
+                err = {}
+            print(f"  ✗ socialtap {e.code} {err.get('code', '')}: {str(err.get('message', ''))[:200]}")
+            return items or None
+        except (urllib.error.URLError, TimeoutError) as e:
+            print(f"  ✗ socialtap request failed: {e}")
+            return items or None
+        items.extend(page.get("data") or [])
+        cursor = (page.get("page") or {}).get("next_cursor")
+        if not cursor:
+            break
+    return items[:want]
 
 
 def run_apify_actor(
